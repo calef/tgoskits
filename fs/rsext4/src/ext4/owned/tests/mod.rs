@@ -11,6 +11,7 @@ mod directory_read;
 mod freed_block_fuzz;
 mod freed_block_release;
 mod freed_block_reuse;
+mod handle_power_loss;
 mod inode_load;
 #[cfg(feature = "USE_MULTILEVEL_CACHE")]
 mod inode_writeback;
@@ -94,6 +95,7 @@ impl BlockIo for MemoryDevice {
             .get_mut(range)
             .ok_or_else(Ext4Error::invalid_input)?
             .copy_from_slice(buffer);
+        handle_power_loss::record_write(sector, buffer);
         Ok(())
     }
 
