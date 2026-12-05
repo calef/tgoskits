@@ -78,21 +78,20 @@ pub(crate) fn validate_legacy_block_count(block_size: usize, blocks: u64) -> Ext
     block_to_path(block_size, last).map(|_| ())
 }
 
-/// Materializes all data mappings reachable below the inode's file size.
-pub(crate) fn resolve_legacy_inode_blocks<B: BlockIo>(
+/// Materializes the data mappings below `logical_limit` blocks, including those
+/// beyond the inode's published file size.
+pub(crate) fn resolve_legacy_inode_blocks_below<B: BlockIo>(
     filesystem: &Ext4FileSystem,
     device: &mut Jbd2Dev<B>,
     inode_number: InodeNumber,
     inode: &Ext4Inode,
+    logical_limit: u64,
 ) -> Ext4Result<BTreeMap<u32, AbsoluteBN>> {
-    resolve_legacy_inode_blocks_with_reader(
-        BlockMapContext::from_filesystem(filesystem),
-        device,
-        inode_number,
-        inode,
-    )
+    LegacyBlockReader::new(filesystem, device, inode_number)?
+        .collect_inode_mappings(inode, logical_limit)
 }
 
+/// Materializes all data mappings reachable below the inode's file size.
 pub(crate) fn resolve_legacy_inode_blocks_with_reader<R: MetadataBlockRead>(
     context: BlockMapContext<'_>,
     device: &mut R,
