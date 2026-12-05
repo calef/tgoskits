@@ -1,4 +1,7 @@
-use super::{split::SplitInfo, *};
+use super::{
+    split::{ExtentRewrite, MiddleExtent, SplitInfo},
+    *,
+};
 
 impl<'a> ExtentTree<'a> {
     /// Splits an unwritten extent so `start..start + len` is represented by an
@@ -19,14 +22,16 @@ impl<'a> ExtentTree<'a> {
             .checked_add(len)
             .ok_or_else(Ext4Error::file_too_large)?;
 
-        let mut root = self.load_root_from_inode()?;
-        self.validate_node(&root, None, None, block_dev.total_blocks(), true)?;
-        let split =
-            self.split_extent_recursive(fs, block_dev, &mut root, start, len, true, true, None)?;
-        match split {
-            None => self.store_root_to_inode(&root),
-            Some(right) => self.promote_split_root(fs, block_dev, root, right),
-        }
+        self.rewrite_extent_range(
+            fs,
+            block_dev,
+            &ExtentRewrite {
+                start,
+                len,
+                expected_unwritten: Some(true),
+                middle: MiddleExtent::Unwritten,
+            },
+        )
     }
 
     /// Splits an initialized extent and marks the exact selected range
@@ -46,14 +51,16 @@ impl<'a> ExtentTree<'a> {
             .checked_add(len)
             .ok_or_else(Ext4Error::file_too_large)?;
 
-        let mut root = self.load_root_from_inode()?;
-        self.validate_node(&root, None, None, block_dev.total_blocks(), true)?;
-        let split =
-            self.split_extent_recursive(fs, block_dev, &mut root, start, len, false, true, None)?;
-        match split {
-            None => self.store_root_to_inode(&root),
-            Some(right) => self.promote_split_root(fs, block_dev, root, right),
-        }
+        self.rewrite_extent_range(
+            fs,
+            block_dev,
+            &ExtentRewrite {
+                start,
+                len,
+                expected_unwritten: Some(false),
+                middle: MiddleExtent::Unwritten,
+            },
+        )
     }
 
     /// Marks an exact prepared unwritten extent initialized after its data I/O
@@ -70,85 +77,42 @@ impl<'a> ExtentTree<'a> {
         self.store_root_to_inode(&root)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn split_extent_recursive<B: BlockIo>(
+    /// Rewrites a range inside one extent, splitting the nodes on its path
+    /// that overflow and moving a full root into new blocks.
+    ///
+    /// Every block the split needs is allocated before any node changes, so a
+    /// lack of space leaves the tree as it was, with or without a journal.
+    pub(super) fn rewrite_extent_range<B: BlockIo>(
         &mut self,
         fs: &mut Ext4FileSystem,
         block_dev: &mut Jbd2Dev<B>,
+        rewrite: &ExtentRewrite,
+    ) -> Ext4Result<()> {
+        let mut root = self.load_root_from_inode()?;
+        self.validate_node(&root, None, None, block_dev.total_blocks(), true)?;
+        let count = self.rewrite_block_count(block_dev, &root, rewrite)?;
+        let mut new_blocks = self.allocate_split_blocks(fs, block_dev, count)?;
+        let split =
+            self.split_extent_recursive(fs, block_dev, &mut root, rewrite, &mut new_blocks, None)?;
+        match split {
+            None => self.store_root_to_inode(&root),
+            Some(right) => self.promote_split_root(fs, block_dev, root, right, &mut new_blocks),
+        }
+    }
+
+    fn split_extent_recursive<B: BlockIo>(
+        &mut self,
+        fs: &Ext4FileSystem,
+        block_dev: &mut Jbd2Dev<B>,
         node: &mut ExtentNode,
-        start: u32,
-        len: u32,
-        expected_unwritten: bool,
-        middle_unwritten: bool,
+        rewrite: &ExtentRewrite,
+        new_blocks: &mut Vec<AbsoluteBN>,
         physical_node: Option<AbsoluteBN>,
     ) -> Ext4Result<Option<SplitInfo>> {
+        let start = rewrite.start;
         match node {
             ExtentNode::Leaf { header, entries } => {
-                let position = entries
-                    .iter()
-                    .position(|extent| {
-                        extent.ee_block <= start
-                            && start < extent.ee_block.saturating_add(extent.len())
-                    })
-                    .ok_or_else(|| {
-                        Ext4Error::invalid_input().with_operation("extent:unwritten_missing")
-                    })?;
-                let original = entries[position];
-                if original.is_unwritten() != expected_unwritten {
-                    return Err(Ext4Error::invalid_input().with_operation("extent:rewrite_state"));
-                }
-                let original_end =
-                    original
-                        .ee_block
-                        .checked_add(original.len())
-                        .ok_or_else(|| {
-                            Ext4Error::corrupted().with_operation("extent:logical_overflow")
-                        })?;
-                let write_end = start
-                    .checked_add(len)
-                    .ok_or_else(Ext4Error::file_too_large)?;
-                if write_end > original_end {
-                    return Err(
-                        Ext4Error::invalid_input().with_operation("extent:unwritten_crossing")
-                    );
-                }
-
-                let mut replacement = Vec::with_capacity(3);
-                let left_len = start - original.ee_block;
-                if left_len != 0 {
-                    replacement.push(build_extent_with_state(
-                        original.ee_block,
-                        original.start_block(),
-                        left_len,
-                        original.is_unwritten(),
-                        "extent:rewrite_left",
-                    )?);
-                }
-                let middle_physical = original
-                    .start_block()
-                    .checked_add(u64::from(left_len))
-                    .ok_or_else(Ext4Error::overflow)?;
-                replacement.push(build_extent_with_state(
-                    start,
-                    middle_physical,
-                    len,
-                    middle_unwritten,
-                    "extent:rewrite_middle",
-                )?);
-                let right_len = original_end - write_end;
-                if right_len != 0 {
-                    let right_physical = middle_physical
-                        .checked_add(u64::from(len))
-                        .ok_or_else(Ext4Error::overflow)?;
-                    replacement.push(build_extent_with_state(
-                        write_end,
-                        right_physical,
-                        right_len,
-                        original.is_unwritten(),
-                        "extent:rewrite_right",
-                    )?);
-                }
-
+                let (position, replacement) = rewrite.replacement(entries)?;
                 entries.splice(position..=position, replacement);
                 header.eh_entries = u16::try_from(entries.len())
                     .map_err(|_| Ext4Error::corrupted().with_operation("extent:entry_overflow"))?;
@@ -162,8 +126,15 @@ impl<'a> ExtentTree<'a> {
                     }
                     return Ok(None);
                 }
-                self.split_leaf_after_rewrite(fs, block_dev, header, entries, physical_node)
-                    .map(Some)
+                self.split_leaf_after_rewrite(
+                    fs,
+                    block_dev,
+                    header,
+                    entries,
+                    new_blocks,
+                    physical_node,
+                )
+                .map(Some)
             }
             ExtentNode::Index { header, entries } => {
                 let partition = entries.partition_point(|index| index.ei_block <= start);
@@ -181,10 +152,8 @@ impl<'a> ExtentTree<'a> {
                     fs,
                     block_dev,
                     &mut child,
-                    start,
-                    len,
-                    expected_unwritten,
-                    middle_unwritten,
+                    rewrite,
+                    new_blocks,
                     Some(child_block),
                 )?;
                 entries[position].ei_block = Self::get_node_start_block(&child);
@@ -212,25 +181,31 @@ impl<'a> ExtentTree<'a> {
                     }
                     return Ok(None);
                 }
-                self.split_index_after_rewrite(fs, block_dev, header, entries, physical_node)
-                    .map(Some)
+                self.split_index_after_rewrite(
+                    fs,
+                    block_dev,
+                    header,
+                    entries,
+                    new_blocks,
+                    physical_node,
+                )
+                .map(Some)
             }
         }
     }
 
     fn split_leaf_after_rewrite<B: BlockIo>(
         &mut self,
-        fs: &mut Ext4FileSystem,
+        fs: &Ext4FileSystem,
         block_dev: &mut Jbd2Dev<B>,
         header: &mut Ext4ExtentHeader,
         entries: &mut Vec<Ext4Extent>,
+        new_blocks: &mut Vec<AbsoluteBN>,
         physical_node: Option<AbsoluteBN>,
     ) -> Ext4Result<SplitInfo> {
         let right_entries = entries.split_off(entries.len() / 2);
         header.eh_entries = entries.len() as u16;
-        self.can_add_inode_sectors_for_block(fs)?;
-        let right_block = fs.alloc_block(block_dev)?;
-        self.add_inode_sectors_for_block(fs)?;
+        let right_block = self.take_split_block(fs, new_blocks)?;
         let right_node = ExtentNode::Leaf {
             header: Ext4ExtentHeader {
                 eh_magic: Ext4ExtentHeader::EXT4_EXT_MAGIC,
@@ -257,17 +232,16 @@ impl<'a> ExtentTree<'a> {
 
     fn split_index_after_rewrite<B: BlockIo>(
         &mut self,
-        fs: &mut Ext4FileSystem,
+        fs: &Ext4FileSystem,
         block_dev: &mut Jbd2Dev<B>,
         header: &mut Ext4ExtentHeader,
         entries: &mut Vec<Ext4ExtentIdx>,
+        new_blocks: &mut Vec<AbsoluteBN>,
         physical_node: Option<AbsoluteBN>,
     ) -> Ext4Result<SplitInfo> {
         let right_entries = entries.split_off(entries.len() / 2);
         header.eh_entries = entries.len() as u16;
-        self.can_add_inode_sectors_for_block(fs)?;
-        let right_block = fs.alloc_block(block_dev)?;
-        self.add_inode_sectors_for_block(fs)?;
+        let right_block = self.take_split_block(fs, new_blocks)?;
         let right_node = ExtentNode::Index {
             header: Ext4ExtentHeader {
                 eh_magic: Ext4ExtentHeader::EXT4_EXT_MAGIC,
@@ -294,14 +268,13 @@ impl<'a> ExtentTree<'a> {
 
     fn promote_split_root<B: BlockIo>(
         &mut self,
-        fs: &mut Ext4FileSystem,
+        fs: &Ext4FileSystem,
         block_dev: &mut Jbd2Dev<B>,
         left_root: ExtentNode,
         right: SplitInfo,
+        new_blocks: &mut Vec<AbsoluteBN>,
     ) -> Ext4Result<()> {
-        self.can_add_inode_sectors_for_block(fs)?;
-        let left_block = fs.alloc_block(block_dev)?;
-        self.add_inode_sectors_for_block(fs)?;
+        let left_block = self.take_split_block(fs, new_blocks)?;
         self.write_node_to_block(block_dev, left_block, &left_root)?;
         let depth = left_root
             .header()
@@ -394,19 +367,196 @@ impl<'a> ExtentTree<'a> {
     }
 }
 
-fn build_extent_with_state(
-    logical: u32,
-    physical: u64,
-    len: u32,
-    unwritten: bool,
-    operation: &'static str,
-) -> Ext4Result<Ext4Extent> {
-    let extent = if unwritten {
-        Ext4Extent::new_unwritten(logical, physical, len)
-    } else {
-        u16::try_from(len)
-            .ok()
-            .map(|len| Ext4Extent::new(logical, physical, len))
+#[cfg(test)]
+mod tests {
+    use alloc::vec::Vec;
+    use core::cell::Cell;
+
+    mod space;
+
+    use super::{super::split::build_extent_with_state, *};
+    use crate::{
+        config::BLOCK_SIZE,
+        ext4::{Ext4FileSystem, mkfs},
     };
-    extent.ok_or_else(|| Ext4Error::corrupted().with_operation(operation))
+
+    struct MemBlockDev {
+        data: Vec<u8>,
+        now: Cell<i64>,
+    }
+
+    impl MemBlockDev {
+        fn range(&self, block_id: crate::io::SectorId, count: u32) -> Ext4Result<(usize, usize)> {
+            let start = block_id.as_usize()? * BLOCK_SIZE;
+            let end = start + BLOCK_SIZE * count as usize;
+            if end > self.data.len() {
+                return Err(Ext4Error::block_out_of_range(
+                    block_id.to_u32()?,
+                    (self.data.len() / BLOCK_SIZE) as u64,
+                ));
+            }
+            Ok((start, end))
+        }
+    }
+
+    impl BlockIo for MemBlockDev {
+        fn write(
+            &mut self,
+            buffer: &[u8],
+            block_id: crate::io::SectorId,
+            count: u32,
+        ) -> Ext4Result<()> {
+            let (start, end) = self.range(block_id, count)?;
+            self.data[start..end].copy_from_slice(&buffer[..end - start]);
+            Ok(())
+        }
+
+        fn read(
+            &mut self,
+            buffer: &mut [u8],
+            block_id: crate::io::SectorId,
+            count: u32,
+        ) -> Ext4Result<()> {
+            let (start, end) = self.range(block_id, count)?;
+            buffer[..end - start].copy_from_slice(&self.data[start..end]);
+            Ok(())
+        }
+
+        fn geometry(&self) -> crate::io::DeviceGeometry {
+            crate::io::DeviceGeometry::new(BLOCK_SIZE as u32, (self.data.len() / BLOCK_SIZE) as u64)
+        }
+
+        fn capabilities(&self) -> crate::io::DeviceCapabilities {
+            crate::io::DeviceCapabilities {
+                flush: true,
+                ..crate::io::DeviceCapabilities::default()
+            }
+        }
+
+        fn flush(&mut self) -> Ext4Result<()> {
+            Ok(())
+        }
+    }
+
+    impl crate::runtime::Clock for MemBlockDev {
+        fn now(&self) -> Ext4Result<Ext4Timestamp> {
+            let sec = self.now.get();
+            self.now.set(sec + 1);
+            Ok(Ext4Timestamp::new(sec, 0))
+        }
+    }
+
+    fn setup_fs() -> (Jbd2Dev<MemBlockDev>, Ext4FileSystem) {
+        let dev = MemBlockDev {
+            data: vec![0u8; 16384 * BLOCK_SIZE],
+            now: Cell::new(1_700_000_000),
+        };
+        let mut jbd = Jbd2Dev::initial_jbd2dev(0, dev, false);
+        mkfs(&mut jbd).unwrap();
+        let fs = Ext4FileSystem::mount(&mut jbd).unwrap();
+        (jbd, fs)
+    }
+
+    fn new_extent_inode() -> Ext4Inode {
+        let mut inode = Ext4Inode::default();
+        inode.i_flags |= Ext4Inode::EXT4_EXTENTS_FL;
+        inode.write_extend_header();
+        inode
+    }
+
+    /// Logical distance between the first blocks of neighboring leaves.
+    const LEAF_SPAN: u32 = 3000;
+    /// Physical block of logical block zero; the data itself is never read.
+    const DATA_BASE: u64 = 4000;
+
+    fn data_extent(logical: u32, unwritten: bool) -> Ext4Extent {
+        build_extent_with_state(
+            logical,
+            DATA_BASE + u64::from(logical),
+            4,
+            unwritten,
+            "test",
+        )
+        .unwrap()
+    }
+
+    /// Logical start, length, physical start and unwritten state of an extent.
+    fn shape(extent: &Ext4Extent) -> (u32, u32, u64, bool) {
+        (
+            extent.ee_block,
+            extent.len(),
+            extent.start_block(),
+            extent.is_unwritten(),
+        )
+    }
+
+    fn header(entries: usize, max: u16, depth: u16) -> Ext4ExtentHeader {
+        Ext4ExtentHeader {
+            eh_magic: Ext4ExtentHeader::EXT4_EXT_MAGIC,
+            eh_entries: entries as u16,
+            eh_max: max,
+            eh_depth: depth,
+            eh_generation: 0,
+        }
+    }
+
+    /// Stores four leaves of extents spaced eight blocks apart below an index
+    /// root that is already at its four-entry capacity. The last leaf is full,
+    /// so splitting one of its extents must grow the tree to depth two.
+    fn store_full_two_level_tree(
+        fs: &mut Ext4FileSystem,
+        dev: &mut Jbd2Dev<MemBlockDev>,
+        tree: &mut ExtentTree<'_>,
+        unwritten: bool,
+    ) {
+        tree.bind_geometry(&fs.superblock);
+        let leaf_max = tree.calc_block_eh_max();
+        let mut index = Vec::new();
+        for leaf in 0..4u32 {
+            let count = if leaf == 3 { u32::from(leaf_max) } else { 2 };
+            let entries: Vec<Ext4Extent> = (0..count)
+                .map(|slot| data_extent(leaf * LEAF_SPAN + slot * 8, unwritten))
+                .collect();
+            let block = fs.alloc_block(dev).unwrap();
+            let node = ExtentNode::Leaf {
+                header: header(entries.len(), leaf_max, 0),
+                entries,
+            };
+            tree.write_node_to_block(dev, block, &node).unwrap();
+            index.push(Ext4ExtentIdx {
+                ei_block: leaf * LEAF_SPAN,
+                ei_leaf_lo: block.raw() as u32,
+                ei_leaf_hi: (block.raw() >> 32) as u16,
+                ei_unused: 0,
+            });
+        }
+        let root = ExtentNode::Index {
+            header: header(index.len(), 4, 1),
+            entries: index,
+        };
+        tree.store_root_to_inode(&root).unwrap();
+    }
+
+    /// First logical block of an extent in the middle of the full leaf.
+    const TARGET: u32 = 3 * LEAF_SPAN + 100 * 8;
+
+    fn store_leaf_root(tree: &mut ExtentTree<'_>, entries: Vec<Ext4Extent>) {
+        let root = ExtentNode::Leaf {
+            header: header(entries.len(), 4, 0),
+            entries,
+        };
+        tree.store_root_to_inode(&root).unwrap();
+    }
+
+    fn root_depth(tree: &ExtentTree<'_>) -> u16 {
+        tree.load_root_from_inode().unwrap().header().eh_depth
+    }
+
+    fn extent_at(
+        tree: &mut ExtentTree<'_>,
+        dev: &mut Jbd2Dev<MemBlockDev>,
+        logical: u32,
+    ) -> (u32, u32, u64, bool) {
+        shape(&tree.find_extent(dev, logical).unwrap().unwrap())
+    }
 }
