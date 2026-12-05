@@ -258,5 +258,5 @@ fn alloc_contiguous_run_best_effort<B: BlockIo>(
     }
 }
 
-#[cfg(all(test, feature = "USE_MULTILEVEL_CACHE"))]
+#[cfg(test)]
 mod tests;

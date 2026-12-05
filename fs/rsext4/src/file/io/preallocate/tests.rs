@@ -90,6 +90,10 @@ fn mounted(total_blocks: u64) -> (Device, Ext4FileSystem, InodeNumber) {
     (dev, fs, file)
 }
 
+fn small() -> (Device, Ext4FileSystem, InodeNumber) {
+    mounted(16 * 1024)
+}
+
 fn reserve(
     dev: &mut Device,
     fs: &mut Ext4FileSystem,
@@ -107,8 +111,17 @@ fn reserve(
     )
 }
 
+#[test]
+fn a_preallocation_can_write_a_dirty_bitmap_out_of_a_full_cache() {
+    let (mut dev, mut fs, file) = small();
+    fs.bitmap_cache = crate::cache::bitmap::BitmapCache::new(1);
+    fs.alloc_inode(&mut dev).expect("dirty the inode bitmap");
+    reserve(&mut dev, &mut fs, file, 0, 2).expect("reserve");
+}
+
 /// Searching fragmented groups must not write out dirty bitmaps of earlier
 /// operations: the handle has no credits for more than one per changed group.
+#[cfg(feature = "USE_MULTILEVEL_CACHE")]
 #[test]
 fn a_search_of_many_fragmented_groups_stays_within_the_handle() {
     let (mut dev, mut fs, file) = mounted(90 * 32 * 1024);

@@ -327,3 +327,6 @@ pub(super) fn punch_legacy_blocks<B: BlockIo>(
         )
     }
 }
+
+#[cfg(test)]
+mod tests;

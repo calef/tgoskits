@@ -1,0 +1,237 @@
+//! Tests for legacy mapping removal on a file mapped only by direct pointers.
+//!
+//! Every direct mapping costs no pointer edit and no revoke, so a chunk costs
+//! exactly two credits per allocation group it frees blocks in, plus two.
+//! The fixture maps logical blocks 0-1 in group 1, 2-3 and 5-6 in group 2, and
+//! 7 in group 3; logical block 4 is a hole.
+
+use alloc::{collections::BTreeMap, vec::Vec};
+
+use super::*;
+use crate::{
+    Clock, DeviceCapabilities, DeviceGeometry, Ext4Timestamp, MkfsOptions, SectorId,
+    mkfs_with_options,
+};
+
+const BLOCK: usize = 1024;
+const BLOCKS: usize = 30000;
+/// Two credits for the inode and superblock, two per allocation group.
+const ONE_GROUP: usize = 4;
+
+struct MemoryDevice {
+    bytes: Vec<u8>,
+}
+
+impl BlockIo for MemoryDevice {
+    fn write(&mut self, buffer: &[u8], sector: SectorId, _count: u32) -> Ext4Result<()> {
+        let start = sector.as_usize()? * BLOCK;
+        self.bytes
+            .get_mut(start..start + buffer.len())
+            .ok_or_else(Ext4Error::io)?
+            .copy_from_slice(buffer);
+        Ok(())
+    }
+
+    fn read(&mut self, buffer: &mut [u8], sector: SectorId, _count: u32) -> Ext4Result<()> {
+        let start = sector.as_usize()? * BLOCK;
+        buffer.copy_from_slice(
+            self.bytes
+                .get(start..start + buffer.len())
+                .ok_or_else(Ext4Error::io)?,
+        );
+        Ok(())
+    }
+
+    fn geometry(&self) -> DeviceGeometry {
+        DeviceGeometry::new(BLOCK as u32, (self.bytes.len() / BLOCK) as u64)
+    }
+
+    fn capabilities(&self) -> DeviceCapabilities {
+        DeviceCapabilities {
+            flush: true,
+            ..DeviceCapabilities::default()
+        }
+    }
+
+    fn flush(&mut self) -> Ext4Result<()> {
+        Ok(())
+    }
+}
+
+impl Clock for MemoryDevice {
+    fn now(&self) -> Ext4Result<Ext4Timestamp> {
+        Ok(Ext4Timestamp::new(1_700_000_000, 0))
+    }
+}
+
+struct Fixture {
+    journal: Jbd2Dev<MemoryDevice>,
+    fs: Ext4FileSystem,
+    inode_num: InodeNumber,
+    inode: Ext4Inode,
+}
+
+/// Allocates `count` blocks, all from `group`, after filling the groups before it.
+fn blocks_in_group(
+    fs: &mut Ext4FileSystem,
+    journal: &mut Jbd2Dev<MemoryDevice>,
+    group: u32,
+    count: u32,
+) -> Vec<AbsoluteBN> {
+    for earlier in 0..group as usize {
+        let free = fs.group_descs[earlier].free_blocks_count();
+        if free > 0 {
+            fs.alloc_blocks(journal, free).expect("fill earlier group");
+        }
+    }
+    let blocks = fs.alloc_blocks(journal, count).expect("allocate");
+    for block in &blocks {
+        let (found, _) = fs.block_allocator.global_to_group(*block).unwrap();
+        assert_eq!(found.raw(), group);
+    }
+    blocks
+}
+
+fn fixture() -> Fixture {
+    let mut journal = Jbd2Dev::initial_jbd2dev(
+        0,
+        MemoryDevice {
+            bytes: alloc::vec![0; BLOCKS * BLOCK],
+        },
+        true,
+    );
+    journal
+        .set_filesystem_block_size(BLOCK)
+        .expect("block size");
+    mkfs_with_options(
+        &mut journal,
+        MkfsOptions {
+            block_size: BLOCK as u32,
+            ..MkfsOptions::default()
+        },
+    )
+    .expect("mkfs");
+    let mut fs = Ext4FileSystem::mount(&mut journal).expect("mount");
+    crate::file::mkfile(&mut journal, &mut fs, "/legacy", None, None).expect("mkfile");
+    let (inode_num, _) = crate::dir::get_inode_with_num(&mut fs, &mut journal, "/legacy")
+        .expect("lookup")
+        .expect("created");
+
+    let layout: [(u32, &[u32]); 3] = [(1, &[0, 1]), (2, &[2, 3, 5, 6]), (3, &[7])];
+    let mut pointers = [0u32; 15];
+    let mut groups = BTreeMap::new();
+    for (group, logicals) in layout {
+        let blocks = blocks_in_group(&mut fs, &mut journal, group, logicals.len() as u32);
+        for (&logical, block) in logicals.iter().zip(blocks) {
+            pointers[logical as usize] = block.to_u32().unwrap();
+            groups.insert(logical, group);
+        }
+    }
+    let mapped = groups.len() as u32;
+    fs.modify_inode(&mut journal, inode_num, |inode| {
+        inode.i_flags &= !Ext4Inode::EXT4_EXTENTS_FL;
+        inode.i_block = pointers;
+        inode.i_size_lo = 8 * BLOCK as u32;
+        inode.i_size_high = 0;
+        inode.i_blocks_lo = mapped * (BLOCK / 512) as u32;
+    })
+    .expect("publish legacy inode");
+    let inode = fs.get_inode_by_num(&mut journal, inode_num).expect("inode");
+    fs.sync_filesystem(&mut journal).expect("sync");
+    let mut fixture = Fixture {
+        journal,
+        fs,
+        inode_num,
+        inode,
+    };
+    assert_eq!(fixture.mapped(), [0, 1, 2, 3, 5, 6, 7]);
+    fixture
+}
+
+impl Fixture {
+    fn mapped(&mut self) -> Vec<u32> {
+        crate::indirect::resolve_all_legacy_inode_blocks(
+            &self.fs,
+            &mut self.journal,
+            self.inode_num,
+            &self.inode,
+        )
+        .expect("resolve")
+        .into_keys()
+        .collect()
+    }
+
+    fn mapping_chunk(&mut self, start: u64, end: u64, limit: usize) -> Ext4Result<Option<Chunk>> {
+        prepare_legacy_mapping_removal_chunk(
+            &mut self.journal,
+            &mut self.fs,
+            self.inode_num,
+            &self.inode,
+            start,
+            end,
+            limit,
+        )
+        .map(|chunk| chunk.map(Chunk::from))
+    }
+}
+
+/// What a chunk exposes: where the cursor moves next and which groups it frees in.
+#[derive(Debug, PartialEq)]
+struct Chunk {
+    next_end: u64,
+    groups: Vec<u32>,
+}
+
+impl From<LegacyMappingChunk> for Chunk {
+    fn from(chunk: LegacyMappingChunk) -> Self {
+        Self {
+            next_end: chunk.next_end,
+            groups: chunk
+                .transaction
+                .footprint
+                .allocation_groups
+                .iter()
+                .map(|group| group.raw())
+                .collect(),
+        }
+    }
+}
+
+fn chunk(next_end: u64, groups: &[u32]) -> Option<Chunk> {
+    Some(Chunk {
+        next_end,
+        groups: groups.to_vec(),
+    })
+}
+
+fn operation(error: Ext4Error) -> &'static str {
+    match error.context() {
+        Some(crate::error::ErrorContext::Operation { op }) => op,
+        _ => panic!("the error names its operation"),
+    }
+}
+
+#[test]
+fn a_removal_can_write_a_dirty_bitmap_out_of_a_full_cache() {
+    let mut f = fixture();
+    f.fs.bitmap_cache = crate::cache::bitmap::BitmapCache::new(1);
+    f.fs.alloc_inode(&mut f.journal).unwrap();
+    let error = f.mapping_chunk(0, 8, ONE_GROUP).unwrap_err();
+    assert_eq!(operation(error), "indirect:restart_credits");
+    assert_eq!(
+        f.mapping_chunk(0, 8, ONE_GROUP + 1).unwrap(),
+        chunk(7, &[3])
+    );
+    let block = BLOCK as u64;
+    punch_legacy_blocks(
+        &mut f.journal,
+        &mut f.fs,
+        f.inode_num,
+        f.inode,
+        7 * block,
+        8 * block,
+    )
+    .expect("punch");
+    f.inode = f.fs.get_inode_by_num(&mut f.journal, f.inode_num).unwrap();
+    assert_eq!(f.mapped(), [0, 1, 2, 3, 5, 6]);
+}
