@@ -507,3 +507,8 @@ fn finish_orphaned_truncate<B: BlockIo>(
         Ok(())
     })
 }
+
+// The only tests here fill the bitmap cache with dirty bitmaps, which
+// stay clean without the multilevel cache.
+#[cfg(all(test, feature = "USE_MULTILEVEL_CACHE"))]
+mod tests;
