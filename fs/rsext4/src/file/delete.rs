@@ -88,6 +88,41 @@ impl InodeOwnedBlocks {
     }
 }
 
+/// Every initialized block the extents of `inode` map, wherever it lies.
+///
+/// Unlike `resolve_inode_blocks`, this is not bounded by the size: an
+/// eviction interrupted after it set the size to zero leaves the extents in
+/// place, and the reap must still free their blocks. A tree that maps more
+/// blocks than the device has, or one logical block twice, is refused.
+fn extent_data_blocks<B: BlockIo>(
+    fs: &mut Ext4FileSystem,
+    block_dev: &mut Jbd2Dev<B>,
+    inode_num: InodeNumber,
+    inode: &mut Ext4Inode,
+) -> Ext4Result<Vec<AbsoluteBN>> {
+    let device_blocks = block_dev.total_blocks();
+    let runs = ExtentTree::with_filesystem(inode, fs, inode_num).initialized_runs_in_range(
+        block_dev,
+        0,
+        u32::MAX,
+    )?;
+    let mut blocks = Vec::new();
+    let mut next_logical = 0u64;
+    for run in runs {
+        if u64::from(run.logical_start) < next_logical {
+            return Err(Ext4Error::corrupted().with_operation("extent:duplicate_mapping"));
+        }
+        next_logical = u64::from(run.logical_start) + u64::from(run.len);
+        if blocks.len() as u64 + u64::from(run.len) > device_blocks {
+            return Err(Ext4Error::corrupted().with_operation("extent:mapped_blocks"));
+        }
+        for offset in 0..run.len {
+            blocks.push(run.physical_start.checked_add(offset)?);
+        }
+    }
+    Ok(blocks)
+}
+
 fn inode_owned_blocks<B: BlockIo>(
     fs: &mut Ext4FileSystem,
     block_dev: &mut Jbd2Dev<B>,
@@ -96,9 +131,7 @@ fn inode_owned_blocks<B: BlockIo>(
 ) -> Ext4Result<InodeOwnedBlocks> {
     ensure_inode_free_is_supported(fs, inode)?;
     let mut mapped_blocks: Vec<AbsoluteBN> = if inode.uses_extents() {
-        resolve_inode_blocks(fs, block_dev, inode_num, inode)?
-            .into_values()
-            .collect()
+        extent_data_blocks(fs, block_dev, inode_num, inode)?
     } else {
         crate::indirect::collect_legacy_inode_ownership(fs, block_dev, inode_num, inode)?
             .into_data_blocks()

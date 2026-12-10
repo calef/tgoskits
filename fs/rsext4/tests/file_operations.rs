@@ -305,6 +305,29 @@ mod file_functional_tests {
     }
 
     /// Covers both shrinking and growing a file and requires Linux EOF zeroing.
+    /// A delete frees every block the extents map, past the size as well: an
+    /// eviction interrupted after it set the size to zero leaves such an inode.
+    #[test]
+    fn delete_frees_blocks_mapped_past_the_size() {
+        let device = MockBlockDevice::new(100 * 1024 * 1024);
+        let mut jbd2_dev = Jbd2Dev::initial_jbd2dev(0, device, true);
+        mkfs(&mut jbd2_dev).expect("mkfs failed");
+        let mut fs = Ext4FileSystem::mount(&mut jbd2_dev).expect("mount failed");
+        let free_blocks_before = fs.superblock.free_blocks_count();
+
+        let data = vec![0x5a; 8 * BLOCK_SIZE];
+        mkfile(&mut jbd2_dev, &mut fs, "/past-size", Some(&data), None).expect("mkfile failed");
+        let (number, _) = dir::get_inode_with_num(&mut fs, &mut jbd2_dev, "/past-size")
+            .expect("lookup failed")
+            .expect("file missing");
+        fs.modify_inode(&mut jbd2_dev, number, |inode| inode.set_size(0))
+            .expect("size update failed");
+        assert!(fs.superblock.free_blocks_count() + 8 <= free_blocks_before);
+
+        delete_file(&mut fs, &mut jbd2_dev, "/past-size").expect("delete failed");
+        assert_eq!(fs.superblock.free_blocks_count(), free_blocks_before);
+    }
+
     #[test]
     fn test_file_truncate() {
         let device = MockBlockDevice::new(100 * 1024 * 1024); // 100MB
