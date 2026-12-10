@@ -421,6 +421,69 @@ mod directory_functional_tests {
         assert_eq!(error.kind(), Ext4ErrorKind::Corrupted);
     }
 
+    /// A `..` record counts as the parent only in the first block; anywhere
+    /// else it is an entry, and the directory is not empty.
+    #[test]
+    fn a_dotdot_record_outside_the_first_block_is_an_entry_not_the_parent() {
+        let device = MockBlockDevice::new(100 * 1024 * 1024);
+        let mut jbd2_dev = Jbd2Dev::initial_jbd2dev(0, device, true);
+        mkfs(&mut jbd2_dev).expect("mkfs failed");
+        let mut fs = Ext4FileSystem::mount(&mut jbd2_dev).expect("mount failed");
+        // A linear directory, so block 1 holds plain records.
+        fs.superblock.s_feature_compat &=
+            !rsext4::superblock::Ext4Superblock::EXT4_FEATURE_COMPAT_DIR_INDEX;
+        mkdir(&mut jbd2_dev, &mut fs, "/d").expect("mkdir failed");
+        let block_size = fs.superblock.block_size();
+        let mut index = 0;
+        loop {
+            let (_, inode) = get_inode_with_num(&mut fs, &mut jbd2_dev, "/d")
+                .expect("lookup failed")
+                .expect("directory missing");
+            if inode.size() >= 2 * block_size {
+                break;
+            }
+            let name = format!("/d/{index:03}{}", "n".repeat(200));
+            mkfile(&mut jbd2_dev, &mut fs, &name, None, None).expect("mkfile failed");
+            index += 1;
+        }
+        let (number, mut inode) = get_inode_with_num(&mut fs, &mut jbd2_dev, "/d")
+            .expect("lookup failed")
+            .expect("directory missing");
+        assert_eq!(inode.size(), 2 * block_size);
+        let first = resolve_inode_block(&fs, &mut jbd2_dev, number, &mut inode, 0)
+            .expect("resolve block 0")
+            .expect("block 0 is mapped");
+        let second = resolve_inode_block(&fs, &mut jbd2_dev, number, &mut inode, 1)
+            .expect("resolve block 1")
+            .expect("block 1 is mapped");
+        // Without metadata checksums a block has no tail record, so block 0
+        // can hold `.` alone, its record covering the whole block; block 1
+        // then opens with a `..` record covering the same.
+        fs.superblock.s_feature_ro_compat &=
+            !rsext4::superblock::Ext4Superblock::EXT4_FEATURE_RO_COMPAT_METADATA_CSUM;
+        let span = block_size as u16;
+        let mut parent = [0u8; 4];
+        fs.datablock_cache
+            .modify(&mut jbd2_dev, first, |data| {
+                parent.copy_from_slice(&data[12..16]);
+                data[4..6].copy_from_slice(&span.to_le_bytes());
+                data[12..].fill(0);
+            })
+            .expect("rewrite block 0");
+        fs.datablock_cache
+            .modify(&mut jbd2_dev, second, |data| {
+                data.fill(0);
+                data[0..4].copy_from_slice(&parent);
+                data[4..6].copy_from_slice(&span.to_le_bytes());
+                data[6] = 2;
+                data[7] = 2;
+                data[8..10].copy_from_slice(b"..");
+            })
+            .expect("rewrite block 1");
+
+        assert!(!is_dir_empty(&mut fs, &mut jbd2_dev, number, &mut inode).expect("scan"));
+    }
+
     /// Verifies empty-directory deletion and records the current behavior for
     /// recreating paths under a directory that was previously removed.
     #[test]

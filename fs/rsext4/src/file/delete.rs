@@ -767,7 +767,11 @@ pub fn delete_dir<B: BlockIo>(
         // Stage 0 scans children and pushes subdirectories for a depth-first
         // traversal.
         if frame.stage == 0 {
-            let dir_blocks = resolve_inode_blocks(fs, block_dev, frame.ino_num, &mut frame.inode)?;
+            // Each run is looked up when the scan reaches it, so the scan never
+            // holds the directory's whole block map. Removing a child rewrites
+            // a block of this directory but frees none, so the walk still finds
+            // the blocks it would have found before.
+            let mut walk = MappedBlockWalk::new(&fs.superblock, &frame.inode)?;
 
             let mut to_descend: Vec<(
                 alloc::string::String,
@@ -777,51 +781,56 @@ pub fn delete_dir<B: BlockIo>(
             )> = Vec::new();
             let mut removed_child_dirs: u32 = 0;
 
-            for &phys in dir_blocks.values() {
-                // Collect child entries first to avoid nested mutable borrows of
-                // `fs` while the data-block cache entry is live.
-                let mut child_entries: Vec<(InodeNumber, alloc::string::String)> = Vec::new();
-                {
-                    let cached = fs.datablock_cache.get_or_load(block_dev, phys)?;
-                    let data = &cached.data;
-                    let iter = DirEntryIterator::new(data);
-                    for (entry, _) in iter {
-                        if entry.is_dot() || entry.is_dotdot() {
-                            continue;
-                        }
-                        let child_name_bytes = entry.name.to_vec();
-                        let child_name_str = match core::str::from_utf8(&child_name_bytes) {
-                            Ok(s) => s,
-                            Err(_) => {
+            while let Some(run) =
+                walk.next_run_in(fs, block_dev, frame.ino_num, &mut frame.inode)?
+            {
+                for offset in 0..run.len {
+                    let phys = run.physical_start.checked_add(offset)?;
+                    // Collect child entries first to avoid nested mutable borrows of
+                    // `fs` while the data-block cache entry is live.
+                    let mut child_entries: Vec<(InodeNumber, alloc::string::String)> = Vec::new();
+                    {
+                        let cached = fs.datablock_cache.get_or_load(block_dev, phys)?;
+                        let data = &cached.data;
+                        let iter = DirEntryIterator::new(data);
+                        for (entry, _) in iter {
+                            if entry.is_dot() || entry.is_dotdot() {
                                 continue;
                             }
+                            let child_name_bytes = entry.name.to_vec();
+                            let child_name_str = match core::str::from_utf8(&child_name_bytes) {
+                                Ok(s) => s,
+                                Err(_) => {
+                                    continue;
+                                }
+                            };
+                            let child_ino = InodeNumber::new(entry.inode)
+                                .map_err(|_| Ext4Error::corrupted())?;
+                            child_entries.push((child_ino, child_name_str.to_string()));
+                        }
+                    }
+
+                    for (child_ino, child_name) in child_entries {
+                        let child_path = if frame.path == "/" {
+                            alloc::format!("/{child_name}")
+                        } else {
+                            alloc::format!("{}/{}", frame.path, child_name)
                         };
-                        let child_ino =
-                            InodeNumber::new(entry.inode).map_err(|_| Ext4Error::corrupted())?;
-                        child_entries.push((child_ino, child_name_str.to_string()));
+
+                        let child_inode = fs.get_inode_by_num(block_dev, child_ino)?;
+
+                        // Delete non-directory children immediately. Directories are
+                        // deferred to the DFS stack.
+                        if !child_inode.is_dir() {
+                            delete_file(fs, block_dev, &child_path)?;
+                            continue;
+                        }
+
+                        removed_child_dirs = removed_child_dirs
+                            .checked_add(1)
+                            .ok_or_else(Ext4Error::overflow)?;
+                        to_descend.push((child_path, child_ino, child_inode, child_name));
                     }
-                }
-
-                for (child_ino, child_name) in child_entries {
-                    let child_path = if frame.path == "/" {
-                        alloc::format!("/{child_name}")
-                    } else {
-                        alloc::format!("{}/{}", frame.path, child_name)
-                    };
-
-                    let child_inode = fs.get_inode_by_num(block_dev, child_ino)?;
-
-                    // Delete non-directory children immediately. Directories are
-                    // deferred to the DFS stack.
-                    if !child_inode.is_dir() {
-                        delete_file(fs, block_dev, &child_path)?;
-                        continue;
-                    }
-
-                    removed_child_dirs = removed_child_dirs
-                        .checked_add(1)
-                        .ok_or_else(Ext4Error::overflow)?;
-                    to_descend.push((child_path, child_ino, child_inode, child_name));
                 }
             }
 
@@ -942,36 +951,80 @@ pub fn is_dir_empty<B: BlockIo>(
         return Err(Ext4Error::corrupted().with_operation("directory:empty_size"));
     }
 
-    let block_size = fs.block_size();
-    let total_blocks = directory_size.div_ceil(block_size as u64);
-    let dir_blocks = resolve_inode_blocks(fs, block_dev, inode_num, inode)?;
-    if !dir_blocks.contains_key(&0) {
-        return Err(Ext4Error::corrupted().with_operation("directory:first_block_hole"));
-    }
+    // Each run is looked up when the scan reaches it, so the scan never holds
+    // the directory's whole block map.
+    let mut walk = MappedBlockWalk::new(&fs.superblock, inode)?;
     let superblock = fs.superblock;
     let inode_count = superblock.s_inodes_count;
     let generation = inode.i_generation;
     let indexed = inode.is_htree_indexed();
     let mut first_block_entries = 0usize;
+    let mut first_run = true;
 
-    for logical in 0..total_blocks {
-        let logical = u32::try_from(logical).map_err(|_| Ext4Error::file_too_large())?;
-        let Some(&phys) = dir_blocks.get(&logical) else {
-            continue;
-        };
-        let cached = fs.datablock_cache.get_or_load(block_dev, phys)?;
-        let data = &cached.data;
-        let dx_checksum = if indexed {
-            crate::checksum::verify_ext4_dx_checksum(&superblock, inode_num.raw(), generation, data)
+    while let Some(run) = walk.next_run_in(fs, block_dev, inode_num, inode)? {
+        if first_run && run.logical_start != 0 {
+            return Err(Ext4Error::corrupted().with_operation("directory:first_block_hole"));
+        }
+        first_run = false;
+        for block in 0..run.len {
+            let logical = run.logical_start + block;
+            let phys = run.physical_start.checked_add(block)?;
+            let cached = fs.datablock_cache.get_or_load(block_dev, phys)?;
+            let block = DirectoryBlock {
+                data: &cached.data,
+                logical,
+                directory: inode_num,
+                generation,
+                indexed,
+            };
+            if !block.holds_no_entry(&superblock, inode_count, &mut first_block_entries)? {
+                return Ok(false);
+            }
+        }
+    }
+    if first_run {
+        return Err(Ext4Error::corrupted().with_operation("directory:first_block_hole"));
+    }
+    if first_block_entries != 2 {
+        return Err(Ext4Error::corrupted().with_operation("directory:dot_entries"));
+    }
+    Ok(true)
+}
+
+/// One block of a directory that [`is_dir_empty`] checks.
+struct DirectoryBlock<'a> {
+    data: &'a [u8],
+    logical: u32,
+    directory: InodeNumber,
+    generation: u32,
+    indexed: bool,
+}
+
+impl DirectoryBlock<'_> {
+    /// Whether the block holds no entry besides `.` and `..`, after its
+    /// checksum and records are checked. `first_block_entries` counts the
+    /// `.` and `..` records found in logical block 0.
+    fn holds_no_entry(
+        &self,
+        superblock: &Ext4Superblock,
+        inode_count: u32,
+        first_block_entries: &mut usize,
+    ) -> Ext4Result<bool> {
+        let data = self.data;
+        let logical = self.logical;
+        let inode_num = self.directory;
+        let generation = self.generation;
+        let dx_checksum = if self.indexed {
+            crate::checksum::verify_ext4_dx_checksum(superblock, inode_num.raw(), generation, data)
         } else {
             None
         };
         let checksum_ok = dx_checksum.unwrap_or_else(|| {
-            let has_required_tail = !crate::crc32c::ext4_superblock_has_metadata_csum(&superblock)
+            let has_required_tail = !crate::crc32c::ext4_superblock_has_metadata_csum(superblock)
                 || data.get(data.len().saturating_sub(5)) == Some(&Ext4DirEntryTail::RESERVED_FT);
             has_required_tail
                 && crate::checksum::verify_ext4_dirblock_checksum(
-                    &superblock,
+                    superblock,
                     inode_num.raw(),
                     generation,
                     data,
@@ -985,26 +1038,23 @@ pub fn is_dir_empty<B: BlockIo>(
         while offset < data.len() {
             let (entry_inode, name, next_offset) =
                 checked_directory_record(data, offset, inode_count)?;
-            if logical == 0 && first_block_entries == 0 {
+            if logical == 0 && *first_block_entries == 0 {
                 if entry_inode != inode_num.raw() || name != b"." {
                     return Err(Ext4Error::corrupted().with_operation("directory:dot"));
                 }
-                first_block_entries += 1;
-            } else if logical == 0 && first_block_entries == 1 {
+                *first_block_entries += 1;
+            } else if logical == 0 && *first_block_entries == 1 {
                 if entry_inode == 0 || name != b".." {
                     return Err(Ext4Error::corrupted().with_operation("directory:dotdot"));
                 }
-                first_block_entries += 1;
+                *first_block_entries += 1;
             } else if entry_inode != 0 {
                 return Ok(false);
             }
             offset = next_offset;
         }
+        Ok(true)
     }
-    if first_block_entries != 2 {
-        return Err(Ext4Error::corrupted().with_operation("directory:dot_entries"));
-    }
-    Ok(true)
 }
 
 /// Remove a non-directory inode from its parent directory.
