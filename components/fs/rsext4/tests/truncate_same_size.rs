@@ -3,9 +3,6 @@
 //! Every test works on an image that mkfs.ext4 made, and the tests that free
 //! blocks have e2fsck find nothing to repair.
 
-// Miri runs only the tests that reach unsafe code, and this file reaches none.
-#![cfg(not(miri))]
-
 use std::{cell::RefCell, fs, path::PathBuf, process::Command, rc::Rc};
 
 use rsext4::*;
