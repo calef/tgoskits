@@ -13,7 +13,14 @@ pub(super) fn filesystem_images(root: &Path) -> anyhow::Result<()> {
         std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect::<Vec<_>>();
     paths.extend(["/usr/sbin".into(), "/sbin".into()]);
     let path = std::env::join_paths(paths)?;
-    let ext4 = &["--test", "linux_image_repro", "--test", "filesystem_growth"][..];
+    let ext4 = &[
+        "--test",
+        "linux_image_repro",
+        "--test",
+        "filesystem_growth",
+        "--test",
+        "truncate_same_size",
+    ][..];
     let mut failures = Vec::new();
     for (package, profile, targets) in [
         ("rsext4", &[][..], ext4),
