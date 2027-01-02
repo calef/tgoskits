@@ -97,10 +97,6 @@ impl MetadataTransactionSnapshot {
 pub(crate) struct GroupCounters {
     free_inodes: u32,
     used_dirs: u32,
-    /// A transaction that allocates and frees the same number of blocks
-    /// leaves the free-block count as it was, so the bitmap's own count of
-    /// changes says whether it changed.
-    block_bitmap_changes: u64,
 }
 
 impl Ext4FileSystem {
@@ -118,14 +114,9 @@ impl Ext4FileSystem {
         credits: impl Into<TransactionCredits>,
         operation: impl FnOnce(&mut Self, &mut Jbd2Dev<B>) -> Ext4Result<T>,
     ) -> Ext4Result<T> {
-        let _read_visibility = self.inodetable_cache.pause_readers();
-        let snapshot = MetadataTransactionSnapshot::capture(self);
-        let result = block_dev
-            .with_transaction_credits(credits.into(), |block_dev| operation(self, block_dev));
-        if result.is_err() {
-            snapshot.restore(self);
-        }
-        result
+        self.restore_on_error(|fs| {
+            block_dev.with_transaction_credits(credits.into(), |block_dev| operation(fs, block_dev))
+        })
     }
 
     /// Ends the previous handle's transaction before running the next
@@ -141,14 +132,9 @@ impl Ext4FileSystem {
         credits: impl Into<TransactionCredits>,
         operation: impl FnOnce(&mut Self, &mut Jbd2Dev<B>) -> Ext4Result<T>,
     ) -> Ext4Result<T> {
-        let _read_visibility = self.inodetable_cache.pause_readers();
-        let snapshot = MetadataTransactionSnapshot::capture(self);
-        let result =
-            block_dev.restart_transaction(credits.into(), |block_dev| operation(self, block_dev));
-        if result.is_err() {
-            snapshot.restore(self);
-        }
-        result
+        self.restore_on_error(|fs| {
+            block_dev.restart_transaction(credits.into(), |block_dev| operation(fs, block_dev))
+        })
     }
 
     /// Runs one metadata state transition and reserves credits for a later
@@ -160,14 +146,32 @@ impl Ext4FileSystem {
         reserved_credits: impl Into<TransactionCredits>,
         operation: impl FnOnce(&mut Self, &mut Jbd2Dev<B>) -> Ext4Result<T>,
     ) -> Ext4Result<(T, ReservedJournalHandle)> {
+        self.restore_on_error(|fs| {
+            block_dev.with_transaction_reservation(
+                credits.into(),
+                reserved_credits.into(),
+                |block_dev| operation(fs, block_dev),
+            )
+        })
+    }
+
+    /// Runs one journal transaction with inode readers paused, and on failure
+    /// puts the in-memory metadata back as it was before the call.
+    ///
+    /// The block groups the transaction changes are recorded from empty. The
+    /// snapshot is taken before that record starts, so restoring it also
+    /// brings back the record of an enclosing transaction.
+    fn restore_on_error<T>(
+        &mut self,
+        transaction: impl FnOnce(&mut Self) -> Ext4Result<T>,
+    ) -> Ext4Result<T> {
         let _read_visibility = self.inodetable_cache.pause_readers();
         let snapshot = MetadataTransactionSnapshot::capture(self);
-        let result = block_dev.with_transaction_reservation(
-            credits.into(),
-            reserved_credits.into(),
-            |block_dev| operation(self, block_dev),
-        );
-        if result.is_err() {
+        let enclosing = self.bitmap_cache.begin_changed_block_groups();
+        let result = transaction(self);
+        if result.is_ok() {
+            self.bitmap_cache.end_changed_block_groups(enclosing);
+        } else {
             snapshot.restore(self);
         }
         result
@@ -176,18 +180,27 @@ impl Ext4FileSystem {
     pub(crate) fn group_counter_snapshot(&self) -> Vec<GroupCounters> {
         self.group_descs
             .iter()
-            .zip(0u32..)
-            .map(|(descriptor, group)| GroupCounters {
+            .map(|descriptor| GroupCounters {
                 free_inodes: descriptor.free_inodes_count(),
                 used_dirs: descriptor.used_dirs_count(),
-                block_bitmap_changes: self
-                    .bitmap_cache
-                    .change_count(&CacheKey::new_block(BGIndex::new(group))),
             })
             .collect()
     }
 
-    /// Publishes only allocation-group metadata changed since `before`.
+    /// Returns the groups whose block bitmap the running metadata transaction
+    /// changed. Outside a transaction nothing records them, which is an error
+    /// rather than an empty set.
+    fn changed_block_groups(&self) -> Ext4Result<Vec<BGIndex>> {
+        self.bitmap_cache
+            .changed_block_groups()
+            .map(|groups| groups.iter().copied().collect())
+            .ok_or_else(|| Ext4Error::corrupted().with_operation("transaction:not_running"))
+    }
+
+    /// Publishes only allocation-group metadata that the running metadata
+    /// transaction changed. `before` holds the inode and directory counts from
+    /// before it; the block bitmaps it changed are recorded as they change,
+    /// since an allocation and a free can leave the free-block count as it was.
     pub(crate) fn flush_changed_group_metadata<B: BlockIo>(
         &mut self,
         block_dev: &mut Jbd2Dev<B>,
@@ -196,6 +209,7 @@ impl Ext4FileSystem {
         if before.len() != self.group_descs.len() {
             return Err(Ext4Error::corrupted().with_operation("transaction:group_count"));
         }
+        let changed_block_groups = self.changed_block_groups()?;
         for (index, previous) in before.iter().copied().enumerate() {
             let group = BGIndex::new(u32::try_from(index).map_err(|_| Ext4Error::overflow())?);
             let descriptor = self
@@ -203,8 +217,7 @@ impl Ext4FileSystem {
                 .ok_or_else(Ext4Error::corrupted)?;
             let free_inodes_changed = descriptor.free_inodes_count() != previous.free_inodes;
             let used_dirs_changed = descriptor.used_dirs_count() != previous.used_dirs;
-            let blocks_changed = self.bitmap_cache.change_count(&CacheKey::new_block(group))
-                != previous.block_bitmap_changes;
+            let blocks_changed = changed_block_groups.contains(&group);
 
             if blocks_changed {
                 self.bitmap_cache
@@ -227,10 +240,10 @@ impl Ext4FileSystem {
         &mut self,
         block_dev: &mut Jbd2Dev<B>,
         inode_num: InodeNumber,
-        before: &[GroupCounters],
     ) -> Ext4Result<()> {
         self.inodetable_cache.flush(block_dev, inode_num)?;
-        self.flush_changed_group_metadata(block_dev, before)?;
+        let groups = self.changed_block_groups()?;
+        self.flush_block_allocation_groups(block_dev, &groups)?;
         self.sync_superblock_if_dirty(block_dev)
     }
 

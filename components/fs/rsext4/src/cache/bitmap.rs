@@ -1,6 +1,10 @@
 //! Bitmap cache helpers.
 
-use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    vec::Vec,
+};
 
 use crate::{
     BITMAP_CACHE_MAX,
@@ -91,8 +95,10 @@ pub struct BitmapCache {
     cache: BTreeMap<CacheKey, CachedBitmap>,
     max_entries: usize,
     access_counter: u64,
-    /// How many times each bitmap has changed, kept across eviction.
-    changes: BTreeMap<CacheKey, u64>,
+    /// Groups whose block bitmap the running metadata transaction changed, or
+    /// `None` outside one. A bitmap can be evicted before its transaction
+    /// publishes the group descriptor, so this cannot be read off the entries.
+    changed_block_groups: Option<BTreeSet<BGIndex>>,
 }
 
 impl BitmapCache {
@@ -102,7 +108,7 @@ impl BitmapCache {
             cache: BTreeMap::new(),
             max_entries,
             access_counter: 0,
-            changes: BTreeMap::new(),
+            changed_block_groups: None,
         }
     }
 
@@ -204,8 +210,11 @@ impl BitmapCache {
         self.ensure_loaded(block_dev, key, block_num)?;
         self.touch(key);
 
-        let changes = self.changes.entry(key).or_default();
-        *changes = changes.saturating_add(1);
+        if key.bitmap_type == BitmapType::Block
+            && let Some(groups) = &mut self.changed_block_groups
+        {
+            groups.insert(key.group_id);
+        }
         let bitmap = self.cache.get_mut(&key).ok_or(Ext4Error::corrupted())?;
         f(Arc::make_mut(&mut bitmap.data).as_mut_slice());
         bitmap.mark_dirty();
@@ -222,9 +231,26 @@ impl BitmapCache {
         Ok(())
     }
 
-    /// Returns how many times one bitmap has changed since the mount.
-    pub(crate) fn change_count(&self, key: &CacheKey) -> u64 {
-        self.changes.get(key).copied().unwrap_or(0)
+    /// Starts an empty record of changed block groups and returns the record
+    /// of the enclosing transaction, if there is one.
+    pub(crate) fn begin_changed_block_groups(&mut self) -> Option<BTreeSet<BGIndex>> {
+        self.changed_block_groups.replace(BTreeSet::new())
+    }
+
+    /// Ends the current record. An enclosing transaction also owns the changes
+    /// of the one that ends; without one nothing is kept.
+    pub(crate) fn end_changed_block_groups(&mut self, enclosing: Option<BTreeSet<BGIndex>>) {
+        let ended = self.changed_block_groups.take().unwrap_or_default();
+        self.changed_block_groups = enclosing.map(|mut groups| {
+            groups.extend(ended);
+            groups
+        });
+    }
+
+    /// Returns the groups whose block bitmap the running metadata transaction
+    /// changed, or `None` outside one.
+    pub(crate) fn changed_block_groups(&self) -> Option<&BTreeSet<BGIndex>> {
+        self.changed_block_groups.as_ref()
     }
 
     /// Evicts one cached bitmap.

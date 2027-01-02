@@ -253,7 +253,6 @@ fn convert_initialized_range_to_unwritten<B: BlockIo>(
                 .header()
                 .eh_depth;
             let credits = extent_split_transaction_credits(fs, depth)?;
-            let counters_before = fs.group_counter_snapshot();
             let original_inode = *inode;
             *inode = fs.with_metadata_transaction(device, credits, |fs, device| {
                 let mut updated = original_inode;
@@ -264,7 +263,7 @@ fn convert_initialized_range_to_unwritten<B: BlockIo>(
                     segment_len,
                 )?;
                 fs.modify_inode(device, inode_num, |on_disk| *on_disk = updated)?;
-                fs.flush_split_metadata(device, inode_num, &counters_before)?;
+                fs.flush_split_metadata(device, inode_num)?;
                 Ok(updated)
             })?;
             for offset in 0..segment_len {

@@ -245,50 +245,112 @@ fn a_split_across_two_groups_survives_power_loss_at_every_write() {
     }
 }
 
-#[test]
-fn a_failed_transaction_restores_a_bitmap_and_its_change_count() {
+/// A synced volume of two groups with a cache for one bitmap, and blocks of
+/// each group to free: freeing one changes that group and no other.
+fn blocks_of_two_groups() -> (TestMount, [Vec<AbsoluteBN>; 2]) {
     let mut mount = mounted_filesystem_of(TWO_GROUPS);
-    let first = CacheKey::new_block(BGIndex::new(0));
-    // One entry, so reading the second group's bitmap writes the first's out.
+    let mut first = Vec::new();
+    while mount.filesystem.group_descs[0].free_blocks_count() >= 1024 {
+        first = mount
+            .filesystem
+            .alloc_blocks(&mut mount.device, 1024)
+            .unwrap();
+    }
+    let second = mount
+        .filesystem
+        .alloc_blocks(&mut mount.device, 1024)
+        .unwrap();
+    mount.sync().unwrap();
     mount.filesystem.bitmap_cache = BitmapCache::new(1);
-    let bitmap = |mount: &mut TestMount, group: u32| {
-        let block = mount.filesystem.group_descs[group as usize].block_bitmap();
-        let bitmap = mount.filesystem.bitmap_cache.get_or_load(
-            &mut mount.device,
-            CacheKey::new_block(BGIndex::new(group)),
-            AbsoluteBN::new(block),
-        );
-        bitmap.unwrap().data.to_vec()
-    };
-    mount.filesystem.alloc_block(&mut mount.device).unwrap();
-    let count = mount.filesystem.bitmap_cache.change_count(&first);
-    let bits = bitmap(&mut mount, 0);
-    assert_eq!(count, 1);
+    (mount, [first, second])
+}
 
+fn changed_groups(fs: &Ext4FileSystem) -> Option<Vec<u32>> {
+    let groups = fs.bitmap_cache.changed_block_groups()?;
+    Some(groups.iter().map(|group| group.raw()).collect())
+}
+
+#[test]
+fn a_transaction_records_only_the_groups_it_changes() {
+    let (mut mount, blocks) = blocks_of_two_groups();
     let (fs, device) = (&mut mount.filesystem, &mut mount.device);
-    let other = fs.group_descs[1].block_bitmap();
-    let failed: Ext4Result<()> = fs.with_metadata_transaction(device, 8, |fs, device| {
-        fs.alloc_block(device)?;
-        assert_eq!(fs.bitmap_cache.change_count(&first), 2);
-        fs.bitmap_cache.get_or_load(
-            device,
-            CacheKey::new_block(BGIndex::new(1)),
-            AbsoluteBN::new(other),
-        )?;
-        assert!(fs.bitmap_cache.get(&first).is_none());
-        assert_eq!(fs.bitmap_cache.change_count(&first), 2);
-        Err(Ext4Error::io())
-    });
-    failed.unwrap_err();
-    assert_eq!(mount.filesystem.bitmap_cache.change_count(&first), count);
-    assert_eq!(bitmap(&mut mount, 0), bits);
+    for (turn, group) in [0, 1, 0].into_iter().enumerate() {
+        fs.with_metadata_transaction(device, 8, |fs, device| {
+            assert_eq!(changed_groups(fs), Some(Vec::new()));
+            fs.free_block(device, blocks[group][2 * turn])?;
+            assert_eq!(changed_groups(fs), Some(alloc::vec![group as u32]));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(changed_groups(fs), None);
+        // A change outside a transaction belongs to none.
+        fs.free_block(device, blocks[group][2 * turn + 1]).unwrap();
+        assert_eq!(changed_groups(fs), None);
+    }
+}
 
-    // Evicted and read again, the count goes on from where it was.
-    bitmap(&mut mount, 1);
-    bitmap(&mut mount, 0);
-    mount.filesystem.alloc_block(&mut mount.device).unwrap();
-    assert_eq!(
-        mount.filesystem.bitmap_cache.change_count(&first),
-        count + 1
-    );
+#[test]
+fn a_failed_transaction_leaves_no_changed_groups() {
+    let (mut mount, blocks) = blocks_of_two_groups();
+    let (fs, device) = (&mut mount.filesystem, &mut mount.device);
+    fs.with_metadata_transaction(device, 8, |fs, device| {
+        for block in blocks.iter().map(|blocks| blocks[0]) {
+            fs.free_block(device, block)?;
+        }
+        assert_eq!(changed_groups(fs), Some(alloc::vec![0, 1]));
+        Err::<(), _>(Ext4Error::io())
+    })
+    .unwrap_err();
+    assert_eq!(changed_groups(fs), None);
+    for block in blocks.iter().map(|blocks| blocks[0]) {
+        assert!(block_is_used(&mut mount, block));
+    }
+}
+
+#[test]
+fn a_nested_transaction_adds_its_groups_only_when_it_succeeds() {
+    let (mut mount, blocks) = blocks_of_two_groups();
+    let (fs, device) = (&mut mount.filesystem, &mut mount.device);
+    fs.with_metadata_transaction(device, 16, |fs, device| {
+        fs.free_block(device, blocks[0][0])?;
+        for (fail, after) in [(true, alloc::vec![0]), (false, alloc::vec![0, 1])] {
+            let nested = fs.with_metadata_transaction(device, 4, |fs, device| {
+                fs.free_block(device, blocks[1][0])?;
+                assert_eq!(changed_groups(fs), Some(alloc::vec![1]));
+                if fail { Err(Ext4Error::io()) } else { Ok(()) }
+            });
+            assert_eq!(nested.is_err(), fail);
+            assert_eq!(changed_groups(fs), Some(after));
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn a_bitmap_evicted_before_the_flush_commits_with_its_descriptor() {
+    let (mut mount, blocks) = blocks_of_two_groups();
+    let number = mount.root_inode();
+    for (turn, order) in [[0, 1], [1, 0]].into_iter().enumerate() {
+        let freed = order.map(|group| blocks[group][turn]);
+        let fs = &mut mount.filesystem;
+        let before = fs.group_counter_snapshot();
+        fs.with_metadata_transaction(&mut mount.device, 8, |fs, device| {
+            for block in freed {
+                fs.free_block(device, block)?;
+            }
+            let first = CacheKey::new_block(BGIndex::new(order[0] as u32));
+            assert!(fs.bitmap_cache.get(&first).is_none());
+            fs.flush_changed_group_metadata(device, &before)?;
+            fs.sync_superblock_if_dirty(device)
+        })
+        .unwrap();
+        mount.device.commit().unwrap();
+
+        let mut remounted = mount_image(device_image(&mut mount));
+        assert_allocation_agrees(&mut remounted, number);
+        for block in freed {
+            assert!(!block_is_used(&mut remounted, block));
+        }
+    }
 }

@@ -88,10 +88,9 @@ pub(super) fn prepare_unwritten_write<B: BlockIo>(
                         .checked_add(reserved_finish_credits)
                         .is_some_and(|total| total <= limit)
             });
-        let counters_before = fs.group_counter_snapshot();
         let original_inode = inode;
         let prepare = |fs: &mut Ext4FileSystem, device: &mut Jbd2Dev<B>| {
-            split_unwritten_run(device, fs, inode_num, original_inode, run, &counters_before)
+            split_unwritten_run(device, fs, inode_num, original_inode, run)
         };
         if reserve_finish {
             let (updated, reserved) = fs.with_metadata_transaction_reservation(
@@ -195,7 +194,6 @@ fn split_unwritten_run<B: BlockIo>(
     inode_num: InodeNumber,
     mut inode: Ext4Inode,
     run: &PreparedUnwrittenRun,
-    counters_before: &[GroupCounters],
 ) -> Ext4Result<Ext4Inode> {
     ExtentTree::with_filesystem(&mut inode, fs, inode_num).prepare_unwritten_write(
         fs,
@@ -204,6 +202,6 @@ fn split_unwritten_run<B: BlockIo>(
         run.len,
     )?;
     fs.modify_inode(device, inode_num, |on_disk| *on_disk = inode)?;
-    fs.flush_split_metadata(device, inode_num, counters_before)?;
+    fs.flush_split_metadata(device, inode_num)?;
     Ok(inode)
 }
